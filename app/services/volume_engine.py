@@ -361,7 +361,24 @@ def compute_earthwork(
         cut_volume = (
             site_int.cut_volume if params.cut_scope == "site" else region_int.cut_volume
         )
+    actual_fill_area = (
+        region_int.fill_area
+        if region_int is not None
+        else site_int.fill_area
+    )
 
+    fill_boundary_area = (
+        region_int.area if region_int is not None else None
+    )
+
+    if params.cut_scope == "site" and site_int is not None:
+        actual_cut_area = site_int.cut_area
+    elif region_int is not None:
+        actual_cut_area = region_int.cut_area
+    elif site_int is not None:
+        actual_cut_area = site_int.cut_area
+    else:
+        actual_cut_area = None
     diag: dict = {
         "integrated_region": "fill_boundary" if only_fill else "site",
         "integrated_area": main.area,
@@ -373,6 +390,14 @@ def compute_earthwork(
         "max_fill_depth": main.max_fill_depth,
         "max_cut_depth": main.max_cut_depth,
         "cut_area": main.cut_area,
+        "actual_fill_area": actual_fill_area,
+        "fill_boundary_area": fill_boundary_area,
+        "actual_cut_area": actual_cut_area,
+        "fill_region_area": region_int.area if region_int is not None else None,
+        "fill_region_cut_area": region_int.cut_area if region_int is not None else None,
+        "site_actual_fill_area": site_int.fill_area if site_int is not None else None,
+        "site_actual_cut_area": site_int.cut_area if site_int is not None else None,
+        "cut_scope": params.cut_scope,
     }
     if params.method == "grid":
         frac = main.extrapolated_area / main.area if main.area else 0.0
@@ -383,10 +408,16 @@ def compute_earthwork(
         diag["extrapolated_vertex_fraction"] = frac
         diag["max_extrapolation_distance"] = mesh.max_extrapolation_distance
         diag["mesh_vertices"] = mesh.vertex_count
-    if frac > 0.10:
+    if params.method == "grid" and frac > 0.10:
         warnings.append(
-            f"{frac:.0%} of the site lies outside the survey coverage and was extrapolated; "
-            "check the volumes near the boundary"
+            f"{frac:.0%} of the integrated area was extrapolated beyond "
+            "survey coverage; check volumes near the boundary"
+        )
+
+    elif params.method == "tin" and frac > 0.10:
+        warnings.append(
+            f"{frac:.0%} of evaluated mesh vertices were outside survey "
+            "coverage and required extrapolation"
         )
     if diag["max_extrapolation_distance"] > 3 * spacing:
         warnings.append(
