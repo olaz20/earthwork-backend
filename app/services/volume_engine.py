@@ -14,6 +14,10 @@ tin   Both surfaces are evaluated on one common Delaunay triangulation (union of
       (area x dz at the centroid of a linear function).
 
 Sign convention: dz = progress - initial.  dz > 0 is fill, dz < 0 is cut.
+
+``prepare_surfaces`` builds the regions and both surface models. It is shared by
+``compute_earthwork`` and by the report's terrain raster (``terrain_raster``), so the
+figures in a report are drawn from exactly the surfaces that produced its volumes.
 """
 from __future__ import annotations
 
@@ -53,6 +57,36 @@ class EngineParams:
     surface: SurfaceConfig = field(default_factory=SurfaceConfig)
 
 
+def engine_params_from_settings(settings: dict | None, method: str | None = None) -> EngineParams:
+    """Rebuild EngineParams from a stored ``resolved`` (or ``requested``) parameter dict.
+
+    ``resolved`` holds the final cell size and boundary spacing, so passing them back in
+    reproduces the original surfaces exactly; with ``requested`` the same defaults are
+    re-derived from the same inputs, which gives the same result.
+    """
+    s = settings or {}
+
+    def get(key, default):
+        value = s.get(key)
+        return default if value is None else value
+
+    defaults = SurfaceConfig()
+    return EngineParams(
+        method=get("method", method or "grid"),
+        cell_size=s.get("cell_size"),
+        boundary_spacing=s.get("boundary_spacing"),
+        dz_tolerance=float(get("dz_tolerance", 0.0)),
+        cut_scope=get("cut_scope", "site"),
+        surface=SurfaceConfig(
+            interpolation=get("interpolation", defaults.interpolation),
+            extrapolation=get("extrapolation", defaults.extrapolation),
+            idw_power=float(get("idw_power", defaults.idw_power)),
+            idw_neighbors=int(get("idw_neighbors", defaults.idw_neighbors)),
+            max_extrapolation_distance=s.get("max_extrapolation_distance"),
+        ),
+    )
+
+
 @dataclass
 class EngineResult:
     site_area: float
@@ -61,6 +95,21 @@ class EngineResult:
     cut_volume: float
     resolved: dict
     diagnostics: dict
+
+
+@dataclass
+class PreparedSurfaces:
+    site: shapely.Geometry
+    fill_region: shapely.Geometry | None
+    work: shapely.Geometry  # the region the surveys must cover
+    only_fill: bool
+    spacing: float
+    cell: float | None
+    boundary_spacing: float
+    boundary_xy: np.ndarray
+    m0: SurfaceModel
+    m1: SurfaceModel
+    warnings: list[str]
 
 
 @dataclass
@@ -126,6 +175,62 @@ def _clip(geoms: np.ndarray, region: shapely.Geometry) -> np.ndarray:
     if (~inside).any():
         out[~inside] = shapely.intersection(geoms[~inside], region)
     return out
+
+
+def prepare_surfaces(
+    initial_xyz: np.ndarray,
+    progress_xyz: np.ndarray,
+    site_xy: np.ndarray,
+    fill_xy: np.ndarray | None,
+    params: EngineParams,
+) -> PreparedSurfaces:
+    """Regions, resolved spacings and both surface models, exactly as the engine uses them."""
+    warnings: list[str] = []
+
+    site, w = build_region(site_xy, "site boundary")
+    warnings += w
+    fill_region = None
+    if fill_xy is not None:
+        fill, w = build_region(fill_xy, "fill boundary")
+        warnings += w
+        fill_region = shapely.intersection(fill, site)
+        if fill_region.is_empty or fill_region.area <= 0:
+            raise EngineError("fill boundary does not overlap the site boundary")
+        if fill_region.area < 0.999 * fill.area:
+            warnings.append("part of the fill boundary lies outside the site and was clipped")
+
+    p0, _ = clean_points(initial_xyz)
+    p1, _ = clean_points(progress_xyz)
+    spacing = min(point_spacing(p0), point_spacing(p1))
+
+    # With a fill boundary and cut_scope="fill_boundary" nothing outside the fill polygon is
+    # integrated, so the surveys only need to cover the fill area (not the whole site).
+    only_fill = fill_region is not None and params.cut_scope == "fill_boundary"
+    work = fill_region if only_fill else site
+
+    cell = None
+    if params.method == "grid":
+        cell = params.cell_size or max(math.sqrt(work.area / _TARGET_CELLS), 0.25 * spacing)
+    b_spacing = params.boundary_spacing or (cell if cell else spacing)
+    b_spacing = max(b_spacing, work.length / _MAX_BOUNDARY_VERTICES)
+    boundary_xy = shapely.get_coordinates(shapely.segmentize(work, b_spacing))
+
+    m0 = SurfaceModel(initial_xyz, params.surface, conform_to_xy=boundary_xy, label="initial survey")
+    m1 = SurfaceModel(progress_xyz, params.surface, conform_to_xy=boundary_xy, label="progress survey")
+
+    return PreparedSurfaces(
+        site=site,
+        fill_region=fill_region,
+        work=work,
+        only_fill=only_fill,
+        spacing=spacing,
+        cell=cell,
+        boundary_spacing=b_spacing,
+        boundary_xy=boundary_xy,
+        m0=m0,
+        m1=m1,
+        warnings=warnings,
+    )
 
 
 # ------------------------------------------------------------------------------- grid
@@ -301,38 +406,12 @@ def compute_earthwork(
     fill_xy: np.ndarray | None,
     params: EngineParams,
 ) -> EngineResult:
-    warnings: list[str] = []
-
-    site, w = build_region(site_xy, "site boundary")
-    warnings += w
-    fill_region = None
-    if fill_xy is not None:
-        fill, w = build_region(fill_xy, "fill boundary")
-        warnings += w
-        fill_region = shapely.intersection(fill, site)
-        if fill_region.is_empty or fill_region.area <= 0:
-            raise EngineError("fill boundary does not overlap the site boundary")
-        if fill_region.area < 0.999 * fill.area:
-            warnings.append("part of the fill boundary lies outside the site and was clipped")
-
-    p0, _ = clean_points(initial_xyz)
-    p1, _ = clean_points(progress_xyz)
-    spacing = min(point_spacing(p0), point_spacing(p1))
-
-    # With a fill boundary and cut_scope="fill_boundary" nothing outside the fill polygon is
-    # integrated, so the surveys only need to cover the fill area (not the whole site).
-    only_fill = fill_region is not None and params.cut_scope == "fill_boundary"
-    work = fill_region if only_fill else site
-
-    cell = None
-    if params.method == "grid":
-        cell = params.cell_size or max(math.sqrt(work.area / _TARGET_CELLS), 0.25 * spacing)
-    b_spacing = params.boundary_spacing or (cell if cell else spacing)
-    b_spacing = max(b_spacing, work.length / _MAX_BOUNDARY_VERTICES)
-    boundary_xy = shapely.get_coordinates(shapely.segmentize(work, b_spacing))
-
-    m0 = SurfaceModel(initial_xyz, params.surface, conform_to_xy=boundary_xy, label="initial survey")
-    m1 = SurfaceModel(progress_xyz, params.surface, conform_to_xy=boundary_xy, label="progress survey")
+    prep = prepare_surfaces(initial_xyz, progress_xyz, site_xy, fill_xy, params)
+    warnings = prep.warnings
+    site, fill_region, work = prep.site, prep.fill_region, prep.work
+    only_fill, spacing, cell = prep.only_fill, prep.spacing, prep.cell
+    b_spacing, boundary_xy = prep.boundary_spacing, prep.boundary_xy
+    m0, m1 = prep.m0, prep.m1
     tol = params.dz_tolerance
 
     if params.method == "grid":

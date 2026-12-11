@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 from xml.sax.saxutils import escape
 
 from app.schemas.progress import ProgressPoint
+
+if TYPE_CHECKING:
+    from app.services.report_figures import TerrainFigures
+    from app.services.terrain_raster import TerrainRaster
+
+logger = logging.getLogger(__name__)
 
 _UNIT_SYMBOLS = {
     "metre": "m", "meter": "m", "metres": "m", "meters": "m", "m": "m",
@@ -37,6 +44,10 @@ _METHOD_NOTES = {
     "zero-change line and integrated exactly.",
 }
 
+_NO_TERRAIN_TEXT = (
+    "A terrain surface and cut/fill distribution map are not included in this report"
+)
+
 
 @dataclass(frozen=True)
 class InputRow:
@@ -65,6 +76,10 @@ class ReportContext:
     settings: dict
     diagnostics: dict
     history: Sequence[ProgressPoint] = field(default_factory=tuple)
+    # Display raster rebuilt from the computation's own surfaces (None = no figures)
+    terrain: "TerrainRaster | None" = None
+    # Why terrain is None, shown in the report instead of the figures
+    terrain_note: str | None = None
 
     @property
     def warnings(self) -> list[str]:
@@ -73,7 +88,7 @@ class ReportContext:
     @property
     def net_volume(self) -> float:
         return self.fill_volume - self.cut_volume
-    
+
     @property
     def actual_fill_area(self) -> float | None:
         value = self.diagnostics.get("actual_fill_area")
@@ -132,6 +147,34 @@ def _setting_rows(ctx: ReportContext) -> list[tuple[str, str]]:
     return rows
 
 
+def _terrain_figures(ctx: ReportContext, dpi: int) -> tuple["TerrainFigures | None", str | None]:
+    """Figures for the report, or (None, reason). A figure failure never breaks the report."""
+    if ctx.terrain is None:
+        return None, ctx.terrain_note
+    try:
+        from app.services.report_figures import render_terrain_figures
+
+        return render_terrain_figures(ctx.terrain, ctx.sym, dpi=dpi), None
+    except Exception:  # noqa: BLE001
+        logger.exception("terrain figures failed for computation %s", ctx.computation_id)
+        return None, "the terrain figures could not be rendered (see server logs)"
+
+
+def _terrain_caption(ctx: ReportContext, figs: "TerrainFigures") -> str:
+    region = (
+        "the fill boundary (the surveys were only required to cover the fill area)"
+        if ctx.terrain.region == "fill_boundary"
+        else "the site boundary"
+    )
+    return (
+        f"Surfaces are sampled from the same surface models and parameters used for the "
+        f"computed volumes, on a {ctx.terrain.cell:,.2f} {ctx.sym} display grid clipped to "
+        f"{region}. The figures are for visual interpretation only; all quantities in this "
+        f"report come from the {(ctx.method or '').upper()} integration. "
+        f"Contour interval {figs.contour_interval:g} {ctx.sym}. "
+        f"3D views use a vertical exaggeration of {figs.vertical_exaggeration:g}x."
+    )
+
 
 def render_pdf(ctx: ReportContext) -> bytes:
     from reportlab.graphics.charts.barcharts import VerticalBarChart
@@ -141,7 +184,9 @@ def render_pdf(ctx: ReportContext) -> bytes:
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import mm
+    from reportlab.lib.utils import ImageReader
     from reportlab.platypus import (
+        Image,
         Paragraph,
         SimpleDocTemplate,
         Spacer,
@@ -172,6 +217,7 @@ def render_pdf(ctx: ReportContext) -> bytes:
     TOP = 19 * mm
     BOTTOM = 19 * mm
     W = PAGE_W - LEFT - RIGHT
+    H = PAGE_H - TOP - BOTTOM
     sym = ctx.sym
 
     # ---------------------------------------------------------
@@ -298,6 +344,17 @@ def render_pdf(ctx: ReportContext) -> bytes:
             result.append(Paragraph(escape(subtitle), styles["SmallCustom"]))
             result.append(Spacer(1, 4))
         return result
+
+    def figure(png: bytes, max_height: float):
+        """PNG flowable at full text width, scaled down to max_height if needed."""
+        iw, ih = ImageReader(io.BytesIO(png)).getSize()
+        w = W
+        h = w * ih / iw
+        if h > max_height:
+            w, h = w * max_height / h, max_height
+        img = Image(io.BytesIO(png), width=w, height=h)
+        img.hAlign = "CENTER"
+        return img
 
     # ---------------------------------------------------------
     # Standard engineering table
@@ -523,6 +580,7 @@ def render_pdf(ctx: ReportContext) -> bytes:
         subject="Earthwork volume and terrain comparison report",
     )
 
+    figs, terrain_missing = _terrain_figures(ctx, dpi=200)
     story = []
 
     # =========================================================
@@ -637,7 +695,49 @@ def render_pdf(ctx: ReportContext) -> bytes:
     ))
 
     # =========================================================
-    # PAGE 2 - TECHNICAL DETAILS
+    # TERRAIN PAGES - 2D plan views, cut/fill map, 3D views
+    # =========================================================
+    if figs is not None:
+        story.append(PageBreak())
+        story.append(Paragraph("TERRAIN MODEL", styles["Eyebrow"]))
+        story.append(Paragraph("Initial and Progress Terrain", styles["ReportTitle"]))
+        story.append(Paragraph(escape(_terrain_caption(ctx, figs)), styles["Subtitle"]))
+
+        story.append(KeepTogether(
+            section(
+                "2D plan view - elevation",
+                "Hillshaded elevation with contours; both surfaces share one colour scale. "
+                "Solid outline: site boundary. Dashed outline: fill boundary.",
+            ) + [figure(figs.plan, H * 0.36)]
+        ))
+        story.append(KeepTogether(
+            section(
+                "3D terrain views",
+                f"Same viewpoint, elevation range and vertical exaggeration "
+                f"({figs.vertical_exaggeration:g}x) for both surfaces.",
+            ) + [figure(figs.view3d, H * 0.34)]
+        ))
+
+        story.append(PageBreak())
+        story.append(Paragraph("TERRAIN MODEL", styles["Eyebrow"]))
+        story.append(Paragraph("Elevation Change", styles["ReportTitle"]))
+        story.append(KeepTogether(
+            section(
+                "2D cut / fill distribution",
+                "Green areas were raised (fill), red areas were lowered (cut). Changes within "
+                f"the dz tolerance of {ctx.terrain.dz_tolerance:g} {sym} are shown neutral.",
+            ) + [figure(figs.change, H * 0.62)]
+        ))
+        if figs.extrapolated_fraction > 0:
+            story.append(Spacer(1, 4))
+            story.append(Paragraph(
+                f"{figs.extrapolated_fraction:.1%} of the displayed area lies outside the "
+                "coverage of at least one survey and is extrapolated (hatched).",
+                styles["SmallCustom"],
+            ))
+
+    # =========================================================
+    # TECHNICAL DETAILS
     # =========================================================
     story.append(PageBreak())
 
@@ -756,18 +856,15 @@ def render_pdf(ctx: ReportContext) -> bytes:
             ]))
             story.extend([warning_box, Spacer(1, 4)])
 
-    # Explicitly avoid presenting unavailable terrain graphics as real.
-    story.extend(section("Terrain visualization"))
-
-    story.append(Paragraph(
-        "A terrain surface, cut/fill distribution map and cross-section "
-        "are not included in this report because the report context does "
-        "not currently provide the actual computation surfaces or mesh. "
-        "These figures should be added only when they can be generated "
-        "from the same stored surfaces and configuration used by the "
-        "completed computation.",
-        styles["SmallCustom"],
-    ))
+    # Only when the figures could not be produced: say so instead of faking them.
+    if figs is None:
+        story.extend(section("Terrain visualization"))
+        reason = terrain_missing or "the computation surfaces are not available"
+        story.append(Paragraph(
+            escape(f"{_NO_TERRAIN_TEXT} because {reason}. Figures are only drawn from the "
+                   "same stored surveys, boundaries and parameters used by the computation."),
+            styles["SmallCustom"],
+        ))
 
     # =========================================================
     # PROGRESS HISTORY - only when available
@@ -863,7 +960,7 @@ def render_xlsx(ctx: ReportContext) -> bytes:
 
     ws = wb.active
     ws.title = "Summary"
-    
+
     rows = [
         ("Metric", "Value", "Unit"),
         ("Site area", ctx.site_area, f"{sym}²"),
@@ -904,6 +1001,31 @@ def render_xlsx(ctx: ReportContext) -> bytes:
               [("Survey date", f"Fill volume ({sym}³)", f"Cut volume ({sym}³)", f"Fill area ({sym}²)", "% by area")] +
               [(p.date, p.fill_volume, p.cut_volume, p.fill_area, p.percent_complete_area) for p in ctx.history],
               number_cols=(2, 3, 4, 5))
+
+    # Terrain figures (needs Pillow for openpyxl images)
+    figs, terrain_missing = _terrain_figures(ctx, dpi=110)
+    tws = wb.create_sheet("Terrain")
+    tws.column_dimensions["A"].width = 100
+    if figs is None:
+        tws["A1"] = "Terrain figures not included: " + (terrain_missing or "surfaces not available")
+    else:
+        from openpyxl.drawing.image import Image as XLImage
+
+        tws["A1"] = "Initial and progress terrain"
+        tws["A1"].font = Font(bold=True, size=13, color="1F4E79")
+        tws["A2"] = _terrain_caption(ctx, figs)
+        tws["A2"].alignment = Alignment(wrap_text=True, vertical="top")
+        tws.row_dimensions[2].height = 60
+        row = 4
+        for title, png in (
+            ("2D plan view - elevation", figs.plan),
+            ("2D elevation change - cut / fill", figs.change),
+            ("3D terrain views", figs.view3d),
+        ):
+            tws.cell(row=row, column=1, value=title).font = Font(bold=True, color="1F4E79")
+            img = XLImage(io.BytesIO(png))
+            tws.add_image(img, f"A{row + 1}")
+            row += int(img.height / 20) + 3  # default row height is 20 px
 
     buf = io.BytesIO()
     wb.save(buf)
